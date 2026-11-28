@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync } from "node:fs";
 import path from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -10,6 +10,7 @@ vi.mock("node:child_process", () => ({
 
 vi.mock("node:fs", () => ({
   existsSync: vi.fn(),
+  lstatSync: vi.fn(),
 }));
 
 import {
@@ -52,6 +53,9 @@ describe("report path auto-detection", () => {
     vi.clearAllMocks();
     vi.mocked(spawn).mockReturnValue(createMockChild("ok"));
     vi.mocked(existsSync).mockReturnValue(false);
+    vi.mocked(lstatSync).mockReturnValue({
+      isSymbolicLink: () => false,
+    } as ReturnType<typeof lstatSync>);
   });
 
   it("uses explicit path without checking auto-detection candidates", async () => {
@@ -110,6 +114,26 @@ describe("report path auto-detection", () => {
     expect(spawn).toHaveBeenCalledTimes(1);
     const [, args] = vi.mocked(spawn).mock.calls[0];
     expect(args).toContain(".infracost/infracost-base.json");
+  });
+
+  it("ignores symlink report candidates during auto-detection", async () => {
+    const cwd = "/tmp/work";
+    vi.mocked(existsSync).mockImplementation((candidate) => {
+      return String(candidate) === path.resolve(cwd, "infracost-diff.json");
+    });
+    vi.mocked(lstatSync).mockReturnValue({
+      isSymbolicLink: () => true,
+    } as ReturnType<typeof lstatSync>);
+
+    const result = await handleUploadTool({
+      workingDirectory: cwd,
+    });
+
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain(
+      "Error: no Infracost JSON report found for infracost_upload.",
+    );
+    expect(spawn).not.toHaveBeenCalled();
   });
 
   it("returns a clear missing-report error when no candidates are found", async () => {
@@ -176,14 +200,61 @@ describe("report path auto-detection", () => {
     expect(result.content[0].text).not.toContain("super-secret-token");
   });
 
-  it("redacts configure api_key values in response text", async () => {
+  it("redacts inline sensitive token arguments in command display", async () => {
+    const cwd = "/tmp/work";
+    vi.mocked(existsSync).mockImplementation((candidate) => {
+      return String(candidate) === path.resolve(cwd, "infracost-diff.json");
+    });
+
+    const result = await handleCommentTool({
+      workingDirectory: cwd,
+      extraArgs: ["--token=super-secret-token"],
+    });
+
+    expect(result.isError).toBe(false);
+    expect(result.content[0].text).toContain("--token=<redacted>");
+    expect(result.content[0].text).not.toContain("super-secret-token");
+  });
+
+  it("enforces dry-run even when conflicting extra args are provided", async () => {
+    const cwd = "/tmp/work";
+    vi.mocked(existsSync).mockImplementation((candidate) => {
+      return String(candidate) === path.resolve(cwd, "infracost-diff.json");
+    });
+
+    const result = await handleCommentTool({
+      workingDirectory: cwd,
+      dryRun: true,
+      extraArgs: ["--dry-run=false", "--format", "json"],
+    });
+
+    expect(result.isError).toBe(false);
+    const [, args] = vi.mocked(spawn).mock.calls[0];
+    expect(args).toContain("--dry-run");
+    expect(args).not.toContain("--dry-run=false");
+    expect(args).toContain("--format");
+    expect(args).toContain("json");
+  });
+
+  it("blocks configure api_key set values to avoid CLI argument leaks", async () => {
     const result = await handleConfigureTool({
       workingDirectory: "/tmp/work",
       set: "api_key=ico-secret",
     });
 
-    expect(result.isError).toBe(false);
-    expect(result.content[0].text).toContain("api_key=<redacted>");
-    expect(result.content[0].text).not.toContain("ico-secret");
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain("setting api_key via 'set' is blocked");
+    expect(spawn).not.toHaveBeenCalled();
+  });
+
+  it("blocks configure api_key set values passed through extraArgs", async () => {
+    const result = await handleConfigureTool({
+      workingDirectory: "/tmp/work",
+      extraArgs: ["set", "api_key", "ico-secret"],
+    });
+
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain("setting api_key via extraArgs is blocked");
+    expect(spawn).not.toHaveBeenCalled();
   });
 });

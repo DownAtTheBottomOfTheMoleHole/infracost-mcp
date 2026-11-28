@@ -108,7 +108,7 @@ export function resolveInfracostCommand(): string {
 
 function resolveCommandFromPath(command: string): string {
   if (command.includes(path.sep) || command.includes("/")) {
-    return command;
+    return path.resolve(command);
   }
 
   const pathValue = process.env.PATH;
@@ -119,6 +119,7 @@ function resolveCommandFromPath(command: string): string {
   const pathEntries = pathValue
     .split(path.delimiter)
     .map((entry) => entry.replace(/^"(.*)"$/, "$1").trim())
+    .map((entry) => path.resolve(entry))
     .filter((entry) => entry.length > 0);
 
   if (pathEntries.length === 0) {
