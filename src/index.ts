@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync } from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { pathToFileURL } from "node:url";
@@ -33,6 +33,27 @@ type ProcessResult = {
 const MAX_CAPTURED_OUTPUT_CHARS = 120_000;
 const OUTPUT_TRUNCATION_MARKER = "\n\n... output truncated ...\n\n";
 const SENSITIVE_FLAG_NAMES = new Set(["--token", "--api-key"]);
+const DRY_RUN_FLAG_PATTERN = /^--(?:no-)?dry-run(?:=.*)?$/i;
+
+function isApiKeyName(value: string): boolean {
+  return value.trim().toLowerCase() === "api_key";
+}
+
+function includesApiKeySettingValue(arg: string): boolean {
+  const match = arg.match(/^\s*api_key\s*=(.*)$/i);
+  return match ? match[1].trim().length > 0 : false;
+}
+
+function redactedSensitiveFlagValue(arg: string): string | undefined {
+  for (const sensitiveFlagName of SENSITIVE_FLAG_NAMES) {
+    const prefix = `${sensitiveFlagName}=`;
+    if (arg.startsWith(prefix)) {
+      return `${sensitiveFlagName}=<redacted>`;
+    }
+  }
+
+  return undefined;
+}
 
 function appendBoundedOutput(existing: string, chunk: string, maxChars: number): string {
   if (maxChars <= 0 || existing.length >= maxChars) {
@@ -57,6 +78,12 @@ function redactCommandArgs(commandArgs: string[]): string[] {
 
   for (let index = 0; index < redactedArgs.length; index += 1) {
     const arg = redactedArgs[index];
+    const redactedSensitiveFlag = redactedSensitiveFlagValue(arg);
+    if (redactedSensitiveFlag) {
+      redactedArgs[index] = redactedSensitiveFlag;
+      continue;
+    }
+
     if (SENSITIVE_FLAG_NAMES.has(arg) && index + 1 < redactedArgs.length) {
       redactedArgs[index + 1] = "<redacted>";
       index += 1;
@@ -65,8 +92,11 @@ function redactCommandArgs(commandArgs: string[]): string[] {
 
     if (arg === "set" && index + 1 < redactedArgs.length) {
       const setArg = redactedArgs[index + 1];
-      if (/^\s*api_key\s*=/.test(setArg)) {
+      if (includesApiKeySettingValue(setArg)) {
         redactedArgs[index + 1] = "api_key=<redacted>";
+      } else if (isApiKeyName(setArg) && index + 2 < redactedArgs.length) {
+        redactedArgs[index + 2] = "<redacted>";
+        index += 2;
       }
     }
   }
@@ -254,9 +284,20 @@ export function resolveReportPath(
   }
 
   for (const candidate of AUTO_REPORT_PATH_CANDIDATES) {
-    if (existsSync(path.resolve(workingDirectory, candidate))) {
-      return candidate;
+    const absoluteCandidatePath = path.resolve(workingDirectory, candidate);
+    if (!existsSync(absoluteCandidatePath)) {
+      continue;
     }
+
+    try {
+      if (lstatSync(absoluteCandidatePath).isSymbolicLink()) {
+        continue;
+      }
+    } catch {
+      continue;
+    }
+
+    return candidate;
   }
 
   return undefined;
@@ -627,14 +668,19 @@ export async function handleCommentTool(args: ToolArgs) {
   }
 
   // Dry run
-  if (readBool(args, "dryRun")) {
-    commandArgs.push("--dry-run");
-  }
+  const dryRun = readBool(args, "dryRun");
 
   // Extra args
   const extraArgs = readStringArray(args, "extraArgs");
   if (extraArgs.length > 0) {
-    commandArgs.push(...extraArgs);
+    const safeExtraArgs = dryRun
+      ? extraArgs.filter((arg) => !DRY_RUN_FLAG_PATTERN.test(arg))
+      : extraArgs;
+    commandArgs.push(...safeExtraArgs);
+  }
+
+  if (dryRun) {
+    commandArgs.push("--dry-run");
   }
 
   const apiKey = readString(args, "apiKey");
@@ -749,6 +795,19 @@ export async function handleConfigureTool(args: ToolArgs) {
   // Set specific configuration key
   const set = readString(args, "set");
   if (set) {
+    if (includesApiKeySettingValue(set)) {
+      return {
+        content: [
+          {
+            type: "text",
+            text:
+              "Error: setting api_key via 'set' is blocked to avoid exposing secrets in process arguments. " +
+              "Use the tool's apiKey input or INFRACOST_API_KEY environment variable instead.",
+          },
+        ],
+        isError: true,
+      };
+    }
     commandArgs.push("set", set);
   }
 
@@ -761,6 +820,40 @@ export async function handleConfigureTool(args: ToolArgs) {
   // Extra args
   const extraArgs = readStringArray(args, "extraArgs");
   if (extraArgs.length > 0) {
+    for (let index = 0; index < extraArgs.length; index += 1) {
+      if (extraArgs[index] !== "set" || index + 1 >= extraArgs.length) {
+        continue;
+      }
+
+      if (includesApiKeySettingValue(extraArgs[index + 1])) {
+        return {
+          content: [
+            {
+              type: "text",
+              text:
+                "Error: setting api_key via extraArgs is blocked to avoid exposing secrets in process arguments. " +
+                "Use the tool's apiKey input or INFRACOST_API_KEY environment variable instead.",
+            },
+          ],
+          isError: true,
+        };
+      }
+
+      if (isApiKeyName(extraArgs[index + 1]) && index + 2 < extraArgs.length) {
+        return {
+          content: [
+            {
+              type: "text",
+              text:
+                "Error: setting api_key via extraArgs is blocked to avoid exposing secrets in process arguments. " +
+                "Use the tool's apiKey input or INFRACOST_API_KEY environment variable instead.",
+            },
+          ],
+          isError: true,
+        };
+      }
+    }
+
     commandArgs.push(...extraArgs);
   }
 
@@ -1219,7 +1312,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => {
             },
             set: {
               type: "string",
-              description: "Set configuration key-value (e.g., 'api_key=YOUR_KEY' or 'currency=EUR').",
+              description:
+                "Set configuration key-value (e.g., 'currency=EUR'). Setting api_key via this input is blocked for security.",
             },
             get: {
               type: "string",

@@ -1,3 +1,4 @@
+import path from "node:path";
 import process from "node:process";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -74,6 +75,13 @@ describe("utils", () => {
 
     process.env.INFRACOST_BINARY_PATH = "/usr/local/bin/infracost-custom";
     expect(resolveInfracostCommand()).toBe("/usr/local/bin/infracost-custom");
+  });
+
+  it("resolveInfracostCommand resolves relative binary override to an absolute path", () => {
+    process.env.INFRACOST_BINARY_PATH = "./bin/infracost-custom";
+    const resolved = resolveInfracostCommand();
+    expect(resolved).toBe(path.resolve("./bin/infracost-custom"));
+    expect(path.isAbsolute(resolved)).toBe(true);
   });
 
   it("generateUsageFile creates defaults for specified resource types", () => {
