@@ -12,7 +12,6 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import {
   type ToolArgs,
-  formatOutput,
   generateUsageFile,
   generateUsageGuidance,
   readBool,
@@ -30,6 +29,113 @@ type ProcessResult = {
   stderr: string;
   timedOut: boolean;
 };
+
+const MAX_CAPTURED_OUTPUT_CHARS = 120_000;
+const OUTPUT_TRUNCATION_MARKER = "\n\n... output truncated ...\n\n";
+const SENSITIVE_FLAG_NAMES = new Set(["--token", "--api-key"]);
+
+function appendBoundedOutput(existing: string, chunk: string, maxChars: number): string {
+  if (maxChars <= 0 || existing.length >= maxChars) {
+    return existing;
+  }
+
+  const remaining = maxChars - existing.length;
+  if (chunk.length <= remaining) {
+    return existing + chunk;
+  }
+
+  if (remaining <= OUTPUT_TRUNCATION_MARKER.length) {
+    return existing + chunk.slice(0, remaining);
+  }
+
+  const safeChunkLength = remaining - OUTPUT_TRUNCATION_MARKER.length;
+  return existing + chunk.slice(0, safeChunkLength) + OUTPUT_TRUNCATION_MARKER;
+}
+
+function redactCommandArgs(commandArgs: string[]): string[] {
+  const redactedArgs = [...commandArgs];
+
+  for (let index = 0; index < redactedArgs.length; index += 1) {
+    const arg = redactedArgs[index];
+    if (SENSITIVE_FLAG_NAMES.has(arg) && index + 1 < redactedArgs.length) {
+      redactedArgs[index + 1] = "<redacted>";
+      index += 1;
+      continue;
+    }
+
+    if (arg === "set" && index + 1 < redactedArgs.length) {
+      const setArg = redactedArgs[index + 1];
+      if (/^\s*api_key\s*=/.test(setArg)) {
+        redactedArgs[index + 1] = "api_key=<redacted>";
+      }
+    }
+  }
+
+  return redactedArgs;
+}
+
+function buildCommandDisplay(command: string, commandArgs: string[]): string {
+  return `${command} ${redactCommandArgs(commandArgs).join(" ")}`;
+}
+
+function setPlatformTokenEnv(
+  env: NodeJS.ProcessEnv,
+  platform: string,
+  token: string,
+): void {
+  const normalizedPlatform = platform.toLowerCase();
+  switch (normalizedPlatform) {
+    case "github":
+      env.GITHUB_TOKEN = token;
+      break;
+    case "gitlab":
+      env.GITLAB_TOKEN = token;
+      break;
+    case "bitbucket":
+      env.BITBUCKET_TOKEN = token;
+      break;
+    case "azure_repos":
+      env.AZURE_DEVOPS_TOKEN = token;
+      env.AZURE_REPOS_TOKEN = token;
+      break;
+    default:
+      env.GITHUB_TOKEN = token;
+      env.GITLAB_TOKEN = token;
+      env.BITBUCKET_TOKEN = token;
+      env.AZURE_DEVOPS_TOKEN = token;
+      env.AZURE_REPOS_TOKEN = token;
+      break;
+  }
+}
+
+function terminateProcessTree(child: ReturnType<typeof spawn>) {
+  if (process.platform === "win32") {
+    if (child.pid) {
+      const killer = spawn(
+        "taskkill",
+        ["/PID", String(child.pid), "/T", "/F"],
+        { stdio: "ignore" },
+      );
+      killer.on("error", () => {
+        child.kill("SIGKILL");
+      });
+    } else {
+      child.kill("SIGKILL");
+    }
+    return;
+  }
+
+  if (child.pid) {
+    try {
+      process.kill(-child.pid, "SIGTERM");
+    } catch {
+      child.kill("SIGTERM");
+    }
+    return;
+  }
+
+  child.kill("SIGTERM");
+}
 
 const server = new Server(
   {
@@ -54,38 +160,75 @@ async function runCommand(
     const child = spawn(command, commandArgs, {
       cwd,
       env,
+      detached: process.platform !== "win32",
       stdio: ["ignore", "pipe", "pipe"],
     });
 
     let stdout = "";
     let stderr = "";
     let timedOut = false;
+    let settled = false;
+    let forcedResolveTimeout: NodeJS.Timeout | undefined;
 
     const timeout = setTimeout(() => {
       timedOut = true;
-      child.kill("SIGTERM");
-      setTimeout(() => child.kill("SIGKILL"), 3000);
+      terminateProcessTree(child);
+      forcedResolveTimeout = setTimeout(() => {
+        if (settled) {
+          return;
+        }
+
+        settled = true;
+        resolve({
+          exitCode: 1,
+          stdout,
+          stderr,
+          timedOut: true,
+        });
+      }, 5000);
     }, timeoutSeconds * 1000);
 
     child.stdout.on("data", (chunk: Buffer | string) => {
-      stdout += chunk.toString();
+      stdout = appendBoundedOutput(
+        stdout,
+        chunk.toString(),
+        MAX_CAPTURED_OUTPUT_CHARS,
+      );
     });
 
     child.stderr.on("data", (chunk: Buffer | string) => {
-      stderr += chunk.toString();
+      stderr = appendBoundedOutput(
+        stderr,
+        chunk.toString(),
+        MAX_CAPTURED_OUTPUT_CHARS,
+      );
     });
 
     child.on("error", (error) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
       clearTimeout(timeout);
+      if (forcedResolveTimeout) {
+        clearTimeout(forcedResolveTimeout);
+      }
       reject(error);
     });
 
     child.on("close", (code) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
       clearTimeout(timeout);
+      if (forcedResolveTimeout) {
+        clearTimeout(forcedResolveTimeout);
+      }
       resolve({
         exitCode: code ?? 1,
-        stdout: formatOutput(stdout),
-        stderr: formatOutput(stderr),
+        stdout,
+        stderr,
         timedOut,
       });
     });
@@ -225,7 +368,7 @@ async function handleBreakdownTool(args: ToolArgs) {
   );
 
   const responseText = [
-    `Command: ${infracostCmd} ${commandArgs.join(" ")}`,
+    `Command: ${buildCommandDisplay(infracostCmd, commandArgs)}`,
     `Working directory: ${workingDirectory}`,
     `Exit code: ${result.exitCode}`,
     result.timedOut ? `Timed out after ${timeoutSeconds} seconds.` : "",
@@ -330,7 +473,7 @@ async function handleDiffTool(args: ToolArgs) {
   );
 
   const responseText = [
-    `Command: ${infracostCmd} ${commandArgs.join(" ")}`,
+    `Command: ${buildCommandDisplay(infracostCmd, commandArgs)}`,
     `Working directory: ${workingDirectory}`,
     `Exit code: ${result.exitCode}`,
     result.timedOut ? `Timed out after ${timeoutSeconds} seconds.` : "",
@@ -407,7 +550,7 @@ export async function handleOutputTool(args: ToolArgs) {
   );
 
   const responseText = [
-    `Command: ${infracostCmd} ${commandArgs.join(" ")}`,
+    `Command: ${buildCommandDisplay(infracostCmd, commandArgs)}`,
     `Working directory: ${workingDirectory}`,
     `Exit code: ${result.exitCode}`,
     result.timedOut ? `Timed out after ${timeoutSeconds} seconds.` : "",
@@ -434,6 +577,7 @@ export async function handleCommentTool(args: ToolArgs) {
   );
 
   const commandArgs: string[] = ["comment"];
+  const env: NodeJS.ProcessEnv = { ...process.env };
 
   // Platform defaults to GitHub for shorter prompts.
   const platform = readString(args, "platform") ?? "github";
@@ -467,7 +611,7 @@ export async function handleCommentTool(args: ToolArgs) {
   // GitHub/GitLab token
   const token = readString(args, "token");
   if (token) {
-    commandArgs.push("--token", token);
+    setPlatformTokenEnv(env, platform, token);
   }
 
   // Tag
@@ -493,8 +637,6 @@ export async function handleCommentTool(args: ToolArgs) {
     commandArgs.push(...extraArgs);
   }
 
-  const env: NodeJS.ProcessEnv = { ...process.env };
-
   const apiKey = readString(args, "apiKey");
   if (apiKey) {
     env.INFRACOST_API_KEY = apiKey;
@@ -514,7 +656,7 @@ export async function handleCommentTool(args: ToolArgs) {
   );
 
   const responseText = [
-    `Command: ${infracostCmd} ${commandArgs.join(" ")}`,
+    `Command: ${buildCommandDisplay(infracostCmd, commandArgs)}`,
     `Working directory: ${workingDirectory}`,
     `Exit code: ${result.exitCode}`,
     result.timedOut ? `Timed out after ${timeoutSeconds} seconds.` : "",
@@ -576,7 +718,7 @@ export async function handleUploadTool(args: ToolArgs) {
   );
 
   const responseText = [
-    `Command: ${infracostCmd} ${commandArgs.join(" ")}`,
+    `Command: ${buildCommandDisplay(infracostCmd, commandArgs)}`,
     `Working directory: ${workingDirectory}`,
     `Exit code: ${result.exitCode}`,
     result.timedOut ? `Timed out after ${timeoutSeconds} seconds.` : "",
@@ -596,7 +738,7 @@ export async function handleUploadTool(args: ToolArgs) {
   };
 }
 
-async function handleConfigureTool(args: ToolArgs) {
+export async function handleConfigureTool(args: ToolArgs) {
   const infracostCmd = resolveInfracostCommand();
   const workingDirectory = path.resolve(
     readString(args, "workingDirectory") ?? process.cwd(),
@@ -643,7 +785,7 @@ async function handleConfigureTool(args: ToolArgs) {
   );
 
   const responseText = [
-    `Command: ${infracostCmd} ${commandArgs.join(" ")}`,
+    `Command: ${buildCommandDisplay(infracostCmd, commandArgs)}`,
     `Working directory: ${workingDirectory}`,
     `Exit code: ${result.exitCode}`,
     result.timedOut ? `Timed out after ${timeoutSeconds} seconds.` : "",
@@ -698,7 +840,7 @@ async function handleAuthTool(args: ToolArgs) {
   );
 
   const responseText = [
-    `Command: ${infracostCmd} ${commandArgs.join(" ")}`,
+    `Command: ${buildCommandDisplay(infracostCmd, commandArgs)}`,
     `Working directory: ${workingDirectory}`,
     `Exit code: ${result.exitCode}`,
     result.timedOut ? `Timed out after ${timeoutSeconds} seconds.` : "",

@@ -1,3 +1,5 @@
+import { existsSync } from "node:fs";
+import path from "node:path";
 import process from "node:process";
 
 export type ToolArgs = Record<string, unknown>;
@@ -96,8 +98,62 @@ export function formatOutput(output: string, maxChars = 120_000): string {
 }
 
 export function resolveInfracostCommand(): string {
-  // Users can override the Infracost binary path via environment variable
-  return process.env.INFRACOST_BINARY_PATH ?? "infracost";
+  const configuredCommand = process.env.INFRACOST_BINARY_PATH?.trim();
+  if (configuredCommand) {
+    return resolveCommandFromPath(configuredCommand);
+  }
+
+  return resolveCommandFromPath("infracost");
+}
+
+function resolveCommandFromPath(command: string): string {
+  if (command.includes(path.sep) || command.includes("/")) {
+    return command;
+  }
+
+  const pathValue = process.env.PATH;
+  if (!pathValue) {
+    return command;
+  }
+
+  const pathEntries = pathValue
+    .split(path.delimiter)
+    .map((entry) => entry.replace(/^"(.*)"$/, "$1").trim())
+    .filter((entry) => entry.length > 0);
+
+  if (pathEntries.length === 0) {
+    return command;
+  }
+
+  if (process.platform === "win32") {
+    const hasExtension = path.extname(command).length > 0;
+    const defaultExts = [".COM", ".EXE", ".BAT", ".CMD"];
+    const pathExts = (process.env.PATHEXT ?? defaultExts.join(";"))
+      .split(";")
+      .map((ext) => ext.trim())
+      .filter((ext) => ext.length > 0);
+    const candidateExts = hasExtension ? [""] : pathExts;
+
+    for (const dir of pathEntries) {
+      for (const ext of candidateExts) {
+        const candidate = path.join(dir, `${command}${ext}`);
+        if (existsSync(candidate)) {
+          return candidate;
+        }
+      }
+    }
+
+    return command;
+  }
+
+  for (const dir of pathEntries) {
+    const candidate = path.join(dir, command);
+    if (existsSync(candidate)) {
+      return candidate;
+    }
+  }
+
+  return command;
 }
 
 export type UsageDefaults = Record<string, Record<string, number | string | boolean>>;

@@ -13,14 +13,20 @@ import {
 } from "./utils.js";
 
 const originalInfracostPath = process.env.INFRACOST_BINARY_PATH;
+const originalPath = process.env.PATH;
 
 afterEach(() => {
   if (originalInfracostPath === undefined) {
     delete process.env.INFRACOST_BINARY_PATH;
-    return;
+  } else {
+    process.env.INFRACOST_BINARY_PATH = originalInfracostPath;
   }
 
-  process.env.INFRACOST_BINARY_PATH = originalInfracostPath;
+  if (originalPath === undefined) {
+    delete process.env.PATH;
+  } else {
+    process.env.PATH = originalPath;
+  }
 });
 
 describe("utils", () => {
@@ -63,6 +69,7 @@ describe("utils", () => {
 
   it("resolveInfracostCommand reads environment override", () => {
     delete process.env.INFRACOST_BINARY_PATH;
+    process.env.PATH = "";
     expect(resolveInfracostCommand()).toBe("infracost");
 
     process.env.INFRACOST_BINARY_PATH = "/usr/local/bin/infracost-custom";
